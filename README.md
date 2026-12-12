@@ -20,9 +20,10 @@ It ingests SBOMs (CycloneDX, SPDX) or generates them from a repository, matches 
 > Status: **released and deployed** (2026-11-24).
 > [`vexpath` 0.1.7 on PyPI](https://pypi.org/project/vexpath/), the platform
 > live at [vexpath.onrender.com](https://vexpath.onrender.com), and an advisory
-> corpus of 19,757 advisories with 27,869 vulnerable symbols across 802
-> packages — published with every release, downloaded by `vexpath advisory
-> pull`, and refreshed daily so it does not decay. The scanner reads seven
+> corpus of 19,934 advisories with 29,077 vulnerable symbols across
+> 830 packages as of 2026-12-11 — published with every release,
+> downloaded by `vexpath advisory pull`, and refreshed daily so it does not
+> decay. The scanner reads seven
 > lockfile formats and both SBOM standards, matches against a
 > reproducible advisory corpus, and reports in table, JSON, Markdown and
 > SARIF. Reachability analysis runs as part of `vexpath scan`: it graphs the
@@ -46,14 +47,14 @@ It ingests SBOMs (CycloneDX, SPDX) or generates them from a repository, matches 
 > one takes hours and no CI job lives that long — so a release stays a
 > draft until it is attached, and `latest` does not move until then.
 >
-> What is left is corpus work rather than engineering. **33.1 % of the 7,663
+> What is left is corpus work rather than engineering. **34.4 % of the 7,758
 > PyPI advisories that have a fix to diff carry a high- or medium-confidence
-> symbol**, against the 60–75 % this design targets — so a finding against a
+> symbol** (measured 2026-12-11), against the 60–75 % this design targets — so a finding against a
 > package whose advisories are not yet extracted comes back *under
-> investigation* rather than cleared. The other 12,094 PyPI records are
+> investigation* rather than cleared. The other 12,176 PyPI records are
 > malicious-package advisories, which have no fix and for which reachability
 > is the wrong question; they are excluded from that figure deliberately,
-> because including them reports 15.5 % and makes a working corpus look
+> because including them reports 13.4 % and makes a working corpus look
 > broken. The daily refresh chips at the gap. And the run measured above is
 > five repositories, not the twenty-five in the benchmark manifest. Both are
 > written up under *Symbol coverage is the real limit* in

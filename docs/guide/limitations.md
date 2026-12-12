@@ -41,17 +41,17 @@ else (`--sbom`).
 ## Symbol coverage is the real limit
 
 A finding can only be cleared if the advisory's fix has been diffed into
-functions. Measured on the published corpus, 2026-11-27:
+functions. Measured on the published corpus of 2026-12-11:
 
 | | |
 |---|---|
-| PyPI advisories in the corpus | 19,757 |
-| — malicious-package records, which have no fix | 12,094 |
-| — analysable: they name a fix to diff | 7,663 |
-| — analysable, with at least one symbol | 3,053 (39.8 %) |
-| **— analysable, with a high- or medium-confidence symbol** | **2,535 (33.1 %)** |
-| Symbols extracted | 27,869 across 802 packages |
-| Analysable advisories still waiting | 4,610 |
+| PyPI advisories in the corpus | 19,934 |
+| — malicious-package records, which have no fix | 12,176 |
+| — analysable: they name a fix to diff | 7,758 |
+| — analysable, with at least one symbol | 3,197 (41.2 %) |
+| **— analysable, with a high- or medium-confidence symbol** | **2,669 (34.4 %)** |
+| Symbols extracted | 29,077 across 830 packages |
+| Analysable advisories still waiting | 4,561 |
 
 The design target is 60–75 % on the last of those, so this is roughly half way.
 Extraction is a resumable crawl over upstream repositories, and a scheduled
@@ -59,7 +59,7 @@ job works through the backlog daily while carrying forward everything already
 extracted.
 
 **Check the denominator before believing any of these.** Over *all* PyPI
-records the same corpus reads 15.5 %, which makes a working system look
+records the same corpus reads 13.4 %, which makes a working system look
 broken: two records in three are `MAL-` malicious-package advisories that have
 no fix commit and for which reachability is the wrong question entirely —
 installing the package is the compromise. That mistake has been made three
@@ -69,8 +69,8 @@ times here, once reporting fix-commit recoverability as 32.9 % when it was
 Where the symbols come from, since provenance decides how much a verdict is
 worth:
 
-- **24,600** from an advisory's fix commit, diffed directly.
-- **3,265** from a tag-to-tag diff, for the two advisories in five that name
+- **25,785** from an advisory's fix commit, diffed directly.
+- **3,288** from a tag-to-tag diff, for the two advisories in five that name
   only a release. A tag's commit *is* the release, so diffing it against its
   parent would describe the wrong change; these diff the previous release
   against the fixed one instead, and are recorded at low confidence because a

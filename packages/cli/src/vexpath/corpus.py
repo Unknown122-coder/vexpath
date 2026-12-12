@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 import httpx
@@ -51,6 +52,18 @@ CORPUS_URL_ENVIRONMENT_VARIABLE = "VEXPATH_CORPUS_URL"
 #: How long to wait for the corpus. It is around ten megabytes compressed, and
 #: a slow connection is not a failure.
 DOWNLOAD_TIMEOUT = 300.0
+
+#: How many times to ask for each file before giving up. GitHub's release
+#: downloads answer 504 now and then -- the weekly self-scan lost its whole run
+#: to a single one on 2026-12-07 -- and fetching a corpus is idempotent, so a
+#: second attempt costs nothing but a moment. Only a server-side or transport
+#: failure is retried: a 404 means no corpus is published, and asking again
+#: would not change that.
+DOWNLOAD_ATTEMPTS = 3
+
+#: Pause between attempts, multiplied by the attempt number. Module-level so a
+#: test can set it to zero rather than wait.
+RETRY_DELAY_SECONDS = 2.0
 
 #: Refuse anything larger. The published corpus is about ten megabytes; a
 #: response far above that is a redirect to something else, a captive portal,
@@ -146,32 +159,66 @@ def pull(
 
 
 def _download(client: httpx.Client, url: str, destination: Path) -> None:
-    """Stream one file to disk, refusing an implausible one."""
-    with client.stream("GET", url) as response:
-        if response.status_code == 404:
-            msg = (
-                f"{url} does not exist. No corpus has been published for this "
-                f"release yet; 'vexpath advisory sync' builds one locally instead."
-            )
-            raise CorpusError(msg)
-        response.raise_for_status()
+    """Stream one file to disk, refusing an implausible one.
 
-        written = 0
-        with destination.open("wb") as handle:
-            for chunk in response.iter_bytes():
-                written += len(chunk)
-                if written > MAX_CORPUS_BYTES:
+    A 5xx or a dropped connection is tried again, up to :data:`DOWNLOAD_ATTEMPTS`
+    times; the last failure is the one raised. A 404 is not tried again, and
+    neither is a file that is too large: both will be the same on the next
+    attempt, and a retry that cannot change the answer only delays it.
+    """
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with client.stream("GET", url) as response:
+                if response.status_code == 404:
                     msg = (
-                        f"{url} is larger than the {MAX_CORPUS_BYTES} byte limit, "
-                        f"which a published corpus is not"
+                        f"{url} does not exist. No corpus has been published for this "
+                        f"release yet; 'vexpath advisory sync' builds one locally instead."
                     )
                     raise CorpusError(msg)
-                handle.write(chunk)
+                if response.status_code >= 500 and attempt < DOWNLOAD_ATTEMPTS:
+                    raise _Transient(response.status_code)
+                response.raise_for_status()
+                _write(response, url, destination)
+                return
+        except (_Transient, httpx.TransportError):
+            if attempt == DOWNLOAD_ATTEMPTS:
+                raise
+            # Truncated on the next attempt by opening for writing again, so a
+            # partial file from this one cannot survive into the result.
+            time.sleep(RETRY_DELAY_SECONDS * attempt)
+
+
+class _Transient(httpx.TransportError):
+    """A server-side failure worth another attempt.
+
+    Shaped as a transport error so the retry loop treats a 504 from GitHub's
+    edge the same way as a connection that dropped: both say nothing about
+    whether the corpus exists.
+    """
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"server answered {status}")
+        self.status = status
+
+
+def _write(response: httpx.Response, url: str, destination: Path) -> None:
+    written = 0
+    with destination.open("wb") as handle:
+        for chunk in response.iter_bytes():
+            written += len(chunk)
+            if written > MAX_CORPUS_BYTES:
+                msg = (
+                    f"{url} is larger than the {MAX_CORPUS_BYTES} byte limit, "
+                    f"which a published corpus is not"
+                )
+                raise CorpusError(msg)
+            handle.write(chunk)
 
 
 __all__ = [
     "CORPUS_URL_ENVIRONMENT_VARIABLE",
     "DEFAULT_CORPUS_URL",
+    "DOWNLOAD_ATTEMPTS",
     "MAX_CORPUS_BYTES",
     "CorpusError",
     "corpus_url",

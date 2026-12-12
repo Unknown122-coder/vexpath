@@ -189,3 +189,71 @@ def test_what_the_caller_asked_for_beats_the_cache(
 
     monkeypatch.setenv("VEXPATH_ADVISORY_SNAPSHOT_DIR", str(tmp_path / "built"))
     assert snapshot_directory() == tmp_path / "built"
+
+
+# --- Transient failures are tried again --------------------------------------
+#
+# GitHub's release downloads answer 504 now and then. One of them cost the
+# weekly self-scan its entire run on 2026-12-07, and would cost a user their
+# `advisory pull` the same way. The fetch is idempotent, so asking again is
+# free; what must not be retried is an answer that will not change.
+
+
+def _flaky_client(
+    metadata: bytes, advisories: bytes, *, failures: list[int]
+) -> tuple[httpx.Client, list[str]]:
+    """A client that fails each request with the next status in ``failures``
+    before succeeding, and records every path it was asked for."""
+    asked: list[str] = []
+    remaining = list(failures)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.path)
+        if remaining:
+            return httpx.Response(remaining.pop(0))
+        body = metadata if request.url.path.endswith("snapshot.json") else advisories
+        return httpx.Response(200, content=body)
+
+    return httpx.Client(transport=httpx.MockTransport(handle)), asked
+
+
+def test_a_gateway_timeout_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(corpus, "RETRY_DELAY_SECONDS", 0.0)
+    metadata, advisories = _built_corpus(tmp_path)
+    client, asked = _flaky_client(metadata, advisories, failures=[504])
+
+    with client:
+        _, count, _ = corpus.pull(
+            tmp_path / "cache", base_url="https://example.test/corpus", client=client
+        )
+
+    assert count == 1
+    # The metadata file was asked for twice: once for the 504, once more.
+    assert asked.count("/corpus.snapshot.json") == 2
+
+
+def test_a_missing_corpus_is_not_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """404 means nothing is published. The next attempt would say the same."""
+    monkeypatch.setattr(corpus, "RETRY_DELAY_SECONDS", 0.0)
+    metadata, advisories = _built_corpus(tmp_path)
+    client, asked = _flaky_client(metadata, advisories, failures=[404, 404, 404])
+
+    with client, pytest.raises(corpus.CorpusError, match="does not exist"):
+        corpus.pull(tmp_path / "cache", base_url="https://example.test/corpus", client=client)
+
+    assert len(asked) == 1
+
+
+def test_persistent_failure_gives_up_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bounded: a server that is down stays down, and the user hears about it
+    after a few seconds rather than never."""
+    monkeypatch.setattr(corpus, "RETRY_DELAY_SECONDS", 0.0)
+    metadata, advisories = _built_corpus(tmp_path)
+    client, asked = _flaky_client(metadata, advisories, failures=[502, 503, 504, 504])
+
+    with client, pytest.raises(corpus.CorpusError, match="could not be downloaded"):
+        corpus.pull(tmp_path / "cache", base_url="https://example.test/corpus", client=client)
+
+    assert len(asked) == corpus.DOWNLOAD_ATTEMPTS
