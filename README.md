@@ -32,8 +32,9 @@ It ingests SBOMs (CycloneDX, SPDX) or generates them from a repository, matches 
 > Symbols come from the advisory's fix commit, extracted by a worker that
 > crawls upstream repositories, and `vexpath reach` explains any single verdict
 > in full. **Measured on five real repositories: 68 of 146 findings cleared as
-> unreachable, none of them unsoundly. Flask alone went from 38 findings to 10
-> worth looking at.** See [docs/05-roadmap.md](docs/05-roadmap.md) for the full
+> unreachable, from 28 of 38 on Flask to 0 of 9 on httpx.** Every clearance
+> passed the benchmark's rule checks, which confirm the tool followed its own
+> rules, not that each verdict was independently proven right. See [docs/05-roadmap.md](docs/05-roadmap.md) for the full
 > run and what limits it.
 >
 > The hosted platform is built: sign in with GitHub, projects, API keys, scan

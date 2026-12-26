@@ -131,8 +131,16 @@ evidence attached so somebody else can disagree.
 
 Measured on five real repositories, scanned through the real command with
 nothing installed and every dependency's source downloaded from the index:
-**68 of 146 findings cleared, none of them unsoundly.** Flask went from 38
-findings to 10 worth looking at.
+**68 of 146 findings cleared**, from 28 of 38 on Flask to 0 of 9 on httpx.
+Flask's other 10 are undecided rather than dangerous: their advisories had no
+extracted symbols to search for.
+
+Every clearance passed the benchmark's rule checks: the advisory's symbols were
+searched for, none was matched, dependency graphs were linked, and there were
+entry points to search from. That shows the tool followed its own rules. It
+does not independently prove each verdict right: the call graph can miss a
+call, and one clearance is documented as checked by hand
+([the roadmap](../05-roadmap.md) has it).
 
 The lever on that number is not the engine — it is how many advisories have
 had their fix commits diffed into symbols. The same five projects cleared 51
