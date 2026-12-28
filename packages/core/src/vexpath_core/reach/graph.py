@@ -32,7 +32,7 @@ from vexpath_core.enums import EdgeKind, SymbolKind
 #: Bumped whenever the builder's output changes in a way that invalidates
 #: cached graphs. Stored with every cached graph so a rebuild can be rolled out
 #: gradually rather than by deleting the cache.
-BUILDER_VERSION = "2"
+BUILDER_VERSION = "4"
 
 #: Suffix marking an edge target as "any method of this class". The builder
 #: emits one when it knows a dispatch is bounded to a single class but cannot
@@ -206,6 +206,15 @@ def _expand_wildcards(nodes: dict[str, Node], edges: dict[str, list[Edge]]) -> N
         edges[source] = expanded
 
 
+def _is_alias(node: Node) -> bool:
+    """Whether this node is a re-exported name rather than a definition.
+
+    A definition always knows where it ends. That is what separates an alias
+    from a function which happens to import exactly one module.
+    """
+    return node.kind is not SymbolKind.MODULE and node.end_line is None
+
+
 def _resolve_aliases(nodes: dict[str, Node], edges: dict[str, list[Edge]]) -> None:
     """Follow re-exports so a method on a re-exported class resolves.
 
@@ -221,7 +230,7 @@ def _resolve_aliases(nodes: dict[str, Node], edges: dict[str, list[Edge]]) -> No
     aliases: dict[str, str] = {}
     for source, targets in edges.items():
         node = nodes.get(source)
-        if node is None or node.kind is SymbolKind.MODULE:
+        if node is None or not _is_alias(node):
             continue
         imports = [edge.target for edge in targets if edge.kind is EdgeKind.IMPORT]
         if len(imports) == 1 and imports[0] != source:
@@ -291,6 +300,10 @@ class SearchResult:
     certain: frozenset[str]
     possible: frozenset[str]
     entry_points: tuple[str, ...]
+    #: Symbols a certain path *calls*, with the edge that does it. Narrower than
+    #: ``certain``: a module is loaded and a class body runs on import, and
+    #: neither of those is a call.
+    called: Mapping[str, Edge] = field(default_factory=dict, repr=False)
     _certain_from: Mapping[str, Edge] = field(default_factory=dict, repr=False)
     _possible_from: Mapping[str, Edge] = field(default_factory=dict, repr=False)
 
@@ -309,6 +322,13 @@ class SearchResult:
         Prefers a path of certain edges when one exists, so the evidence shown
         matches the verdict given.
         """
+        call = self.called.get(symbol)
+        if call is not None and symbol not in self.entry_points:
+            # The shortest path to a class is usually the import that defines
+            # it. When something also calls it, that is the evidence to show.
+            before = self.path_to(call.source, graph) if call.source != symbol else ()
+            if before and all(step.symbol != symbol for step in before):
+                return (*before, _step(graph, symbol, call.kind, call.line))
         for predecessors in (self._certain_from, self._possible_from):
             if symbol in predecessors or symbol in self.entry_points:
                 return _walk_back(symbol, predecessors, graph)
@@ -341,22 +361,23 @@ def _walk_back(
 
     chain.reverse()
 
-    def step(name: str, kind: EdgeKind, line: int | None = None) -> PathStep:
-        node = graph.nodes.get(name)
-        return PathStep(
-            symbol=name,
-            file=node.file if node else None,
-            line=line if line is not None else (node.line if node else None),
-            edge_kind=kind,
-        )
-
     if not chain:
         # The symbol is itself an entry point.
-        return (step(symbol, EdgeKind.STATIC),)
+        return (_step(graph, symbol, EdgeKind.STATIC),)
 
-    steps = [step(chain[0].source, EdgeKind.STATIC)]
-    steps.extend(step(edge.target, edge.kind, edge.line) for edge in chain)
+    steps = [_step(graph, chain[0].source, EdgeKind.STATIC)]
+    steps.extend(_step(graph, edge.target, edge.kind, edge.line) for edge in chain)
     return tuple(steps)
+
+
+def _step(graph: CallGraph, name: str, kind: EdgeKind, line: int | None = None) -> PathStep:
+    node = graph.nodes.get(name)
+    return PathStep(
+        symbol=name,
+        file=node.file if node else None,
+        line=line if line is not None else (node.line if node else None),
+        edge_kind=kind,
+    )
 
 
 def search(graph: CallGraph, entry_points: Sequence[str] | None = None) -> SearchResult:
@@ -376,9 +397,34 @@ def search(graph: CallGraph, entry_points: Sequence[str] | None = None) -> Searc
         certain=frozenset(certain),
         possible=frozenset(possible),
         entry_points=present,
+        called=_called(graph, certain),
         _certain_from=certain_from,
         _possible_from=possible_from,
     )
+
+
+def _called(graph: CallGraph, certain: set[str]) -> dict[str, Edge]:
+    """Find what the certain part of the graph calls, not merely imports.
+
+    A re-export is transparent: calling ``requests.Session`` calls the class it
+    names, although the hop between the two is recorded as an import.
+    """
+    called: dict[str, Edge] = {}
+    queue: deque[str] = deque()
+    for source in certain:
+        for edge in graph.successors(source):
+            if edge.kind is EdgeKind.STATIC and edge.target not in called:
+                called[edge.target] = edge
+                queue.append(edge.target)
+    while queue:
+        node = graph.nodes.get(queue.popleft())
+        if node is None or not _is_alias(node):
+            continue
+        for edge in graph.successors(node.symbol):
+            if edge.kind is EdgeKind.IMPORT and edge.target not in called:
+                called[edge.target] = edge
+                queue.append(edge.target)
+    return called
 
 
 def _traverse(

@@ -1393,8 +1393,8 @@ passed against a stale wheel at an unchanged version number, which is the same
 hazard a cache gives every user.
 
 **The launch documentation** is four pages written for somebody deciding
-whether to trust this: a quickstart, how reachability works including the five
-rules that each make it clear *fewer* findings, how to verify our attestations
+whether to trust this: a quickstart, how reachability works including the
+rules that keep a verdict honest, how to verify our attestations
 and ours about yours, and a limitations page with the per-ecosystem capability
 matrix. The README points at limitations first, deliberately — it is the page
 that says what this does badly.
@@ -1428,6 +1428,31 @@ that says what this does badly.
   number in this document -- 68 of 146 findings cleared, Flask from 38 to 10 --
   rests on those five. It is the number most worth growing, because it is the
   one a sceptical reader will push on first.
+
+- **Implicit calls are not followed**: context managers, iteration, operators.
+  Context managers matter most, being how locks, files and sessions are used.
+
+### Corrected after a real scan, 2026-12-28
+
+Scanning an unpublished project with 135 components produced sixteen confirmed
+findings, and none survived a reading of the source. What was wrong, all fixed:
+
+- One package pinned at two versions was judged by the graph of either.
+- A match on a module and a class together was reported as a confirmed call.
+- An import inside a function was treated as running with its module.
+- Importing `a.b` did not record that `a` runs first.
+- Calls in a class body and in default arguments, which run on import, were
+  skipped. Functions defined inside `try` or `if` were folded into the module.
+
+The same scan now gives 24 possible, 5 cleared and 22 undecided. The five were
+checked by hand: they concern two filelock classes that nothing outside
+filelock names.
+
+The benchmark was rerun before and after on the same commits and the same
+corpus. Every one of the 146 findings kept its verdict, so 68 still stands.
+Against the corpus of 2026-12-28 the same commits give 176 of 267 cleared, with
+no rule broken. That is newer data rather than a better engine, and
+`results.json` still holds the November run.
 
 ## Post-v1 backlog (not scheduled)
 

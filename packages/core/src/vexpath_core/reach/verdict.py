@@ -79,6 +79,9 @@ class ReachabilityContext:
     #: Packages whose own call graph is linked into the search. A component
     #: outside this set cannot be cleared, only confirmed or admitted unknown.
     analysed_packages: frozenset[str] = frozenset()
+    #: Which version each of those graphs was built from. A graph answers only
+    #: for that version, and a lockfile can hold two.
+    analysed_versions: Mapping[str, str] = field(default_factory=dict)
     #: Every symbol the analysis saw referenced, whether or not it is defined
     #: in a linked graph. A call to a vulnerable symbol counts even when the
     #: dependency's internals are invisible.
@@ -152,6 +155,21 @@ def decide(
             searched=tuple(symbol.symbol for symbol in symbols),
         )
 
+    package = finding.component.name
+    analysed = context.analysed_versions.get(package)
+    if analysed is not None and analysed != finding.component.version:
+        return _unknown(
+            ReachReason.PACKAGE_NOT_ANALYSED,
+            context,
+            explanation=(
+                f"The lockfile pins more than one version of {package}. The one "
+                f"analysed was {analysed}, and its code says nothing about "
+                f"{finding.component.version}, so whether this version's "
+                f"vulnerable code can run is unknown."
+            ),
+            searched=tuple(symbol.symbol for symbol in symbols),
+        )
+
     # The advisory's names are not necessarily this version's names. Resolved
     # before anything is searched for, so every verdict below -- including a
     # clearance -- is computed against names this version actually defines.
@@ -165,13 +183,30 @@ def decide(
         if symbol not in context.result.certain and symbol in context.result.possible
     )
 
-    if certain and _only_class_bodies(certain, context):
-        # Every certain match is a class arrived at purely by import. The class
+    # Judged one match at a time. Asking whether *every* match was a class, and
+    # then whether every match was a module, let a mixture of the two through
+    # both questions and out as a confirmation.
+    called = tuple(symbol for symbol in certain if _is_called(symbol, context))
+    if called:
+        # The called ones first, because the first is the evidence shown.
+        rest = tuple(symbol for symbol in certain if symbol not in called)
+        return _reached(
+            ReachStatus.REACHABLE_CONFIRMED,
+            (*called, *rest),
+            targets,
+            context,
+            symbols,
+            renamed=renamed,
+        )
+
+    classes = tuple(symbol for symbol in certain if _is_class(symbol, context))
+    if classes:
+        # The best certain match is a class arrived at purely by import. The class
         # statement ran, which is not the same as its methods running, so this
         # is a possibility rather than a confirmation.
         return _reached(
             ReachStatus.REACHABLE_POSSIBLE,
-            certain,
+            (*classes, *(symbol for symbol in certain if symbol not in classes)),
             targets,
             context,
             symbols,
@@ -179,7 +214,7 @@ def decide(
             renamed=renamed,
             cause=ReachReason.CLASS_BODY_ONLY,
         )
-    if certain and _only_module_level(certain, context):
+    if certain:
         # Module-level code runs when the package is imported, so this is
         # reached. What it is not is confirmed: the fix changed a constant or
         # a module-level statement rather than a function, and running an
@@ -195,10 +230,6 @@ def decide(
             renamed=renamed,
             cause=ReachReason.MODULE_LEVEL_ONLY,
         )
-    if certain:
-        return _reached(
-            ReachStatus.REACHABLE_CONFIRMED, certain, targets, context, symbols, renamed=renamed
-        )
     if possible:
         return _reached(
             ReachStatus.REACHABLE_POSSIBLE, possible, targets, context, symbols, renamed=renamed
@@ -206,7 +237,6 @@ def decide(
 
     # Nothing was reached. Whether that means anything depends on whether the
     # search could see inside the package at all.
-    package = finding.component.name
     if not context.has_graph_for(package):
         return _unknown(
             ReachReason.PACKAGE_NOT_ANALYSED,
@@ -369,26 +399,6 @@ _CLASS_BODY_ONLY = (
 )
 
 
-def _only_module_level(matched: Sequence[str], context: ReachabilityContext) -> bool:
-    """True when every match is a module rather than something callable.
-
-    A module is recorded as the vulnerable symbol when the fix changed code
-    outside any definition: a constant, a module-level statement. Importing
-    the package runs that, which is why it counts as reached at all -- but
-    "the assignment ran" is weaker than "the vulnerable function was called",
-    and reporting both as ``reachable_confirmed`` gave them equal weight.
-
-    Measured when this was introduced: 136 of 3,028 advisory/package pairs in
-    the PyPI corpus rested on module-level evidence alone, all of them
-    reported as confirmed.
-    """
-    for symbol in matched:
-        node = context.graph.nodes.get(symbol)
-        if node is None or node.kind is not SymbolKind.MODULE:
-            return False
-    return True
-
-
 def _module_level_explanation(symbol: str, context: ReachabilityContext) -> str:
     """Say what import-time execution does and does not establish.
 
@@ -408,28 +418,34 @@ def _module_level_explanation(symbol: str, context: ReachabilityContext) -> str:
     )
 
 
-def _only_class_bodies(matched: Sequence[str], context: ReachabilityContext) -> bool:
-    """True when every match is a class arrived at only through imports.
+def _is_class(symbol: str, context: ReachabilityContext) -> bool:
+    node = context.graph.nodes.get(symbol)
+    return node is not None and node.kind is SymbolKind.CLASS
 
-    Importing a module executes its class statements, so a class is reachable
-    from any code that imports its module. That is real execution, but it is
-    the class body, not the methods inside it. An advisory whose fix changed a
-    method also names the enclosing class, and without this check a one-line
-    application that merely imports the package would be told its vulnerable
-    code can run.
 
-    A module target is deliberately not treated this way: when a fix changed
-    module-level code, importing the module does run exactly that code.
+def _is_called(symbol: str, context: ReachabilityContext) -> bool:
+    """Whether a certainly reached symbol is called, not merely imported.
+
+    A module is recorded as the vulnerable symbol when the fix changed code
+    outside any definition: a constant, a module-level statement. Importing
+    the package runs that, which is why it counts as reached at all -- but
+    "the assignment ran" is weaker than "the vulnerable function was called",
+    and reporting both as ``reachable_confirmed`` gave them equal weight.
+
+    Importing a module executes its class statements too, so a class is
+    reachable from any code that imports its module. That is the class body,
+    not the methods inside it. An advisory whose fix changed a method also
+    names the enclosing class, and without this check a one-line application
+    that merely imports the package would be told its vulnerable code can run.
+
+    A function has no such halfway state: nothing reaches one except a call.
     """
-    for symbol in matched:
-        node = context.graph.nodes.get(symbol)
-        if node is None or node.kind is not SymbolKind.CLASS:
-            return False
-        path = context.result.path_to(symbol, context.graph)
-        # The first step is the entry point and has no incoming edge.
-        if any(step.edge_kind is not EdgeKind.IMPORT for step in path[1:]):
-            return False
-    return True
+    node = context.graph.nodes.get(symbol)
+    if node is not None and node.kind is SymbolKind.MODULE:
+        return False
+    if node is not None and node.kind is not SymbolKind.CLASS:
+        return True
+    return symbol in context.result.called
 
 
 def _targets(graph: CallGraph, symbols: Sequence[VulnerableSymbol]) -> tuple[str, ...]:
@@ -635,7 +651,7 @@ def _reached_explanation(
     return (
         f"{symbol} may be called from {start}, but every path found depends on a "
         f"call this analysis could not resolve precisely, such as dynamic "
-        f"dispatch. Treat it as reachable until proven otherwise."
+        f"dispatch, or on an import inside a function that may never be called. Treat it as reachable until proven otherwise."
     )
 
 

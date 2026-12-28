@@ -243,6 +243,7 @@ def prepare_reachability(
         result=result,
         entry_points=entry_points,
         analysed_packages=frozenset(dependencies.analysed),
+        analysed_versions=dict(dependencies.versions),
         mentioned=mentioned_symbols(graph),
         import_names=import_roots(graph),
     )

@@ -35,10 +35,11 @@ of those symbols is reachable.
 Only then: a finding is cleared **only** when the dependency's own code was
 traversed and no path reached the advisory's symbols.
 
-## The five rules that make a clearance honest
+## The seven rules that make a verdict honest
 
-Each of these was a bug that looked like working code. Each one makes the tool
-clear *fewer* findings, which is the direction a safety property has to err.
+Each of these was a bug that looked like working code. Most of them make the
+tool clear *fewer* findings, which is the direction a safety property has to
+err. The rest stop it claiming more than it found.
 
 **Importing a module does not reach the functions it defines.** Treating a
 definition as execution makes every function of every installed package
@@ -62,15 +63,28 @@ exist and the finding is wrongly cleared.
 module executes its `class` statements, so any code importing `nltk` reached
 `Downloader` by three import edges, and the verdict read "the vulnerable code
 can run". It does not say that. Such a match is `reachable_possible`, with the
-reason printed. A *module* reached by import is still a confirmation, because a
-fix to module-level code does run on import.
+reason printed. A *module* reached by import is treated the same way: the
+changed line does run, but that is not the same as triggering the problem. A
+match on both a class and a module is still not a call.
 
 **A class does not expand to methods the advisory did not name.** Expanding
 `nltk`'s `Downloader` added all 36 of its members, two of which run on
 instantiation, so an unrelated method counted as reaching the vulnerability. A
 class expands to its methods only when the advisory names no method inside it.
 
-The last two were found only by scanning a real installed package. No fixture
+**An import inside a function runs only if the function does.** `torch` imports
+`filelock` inside a debugging method, and thirteen findings were confirmed
+through it although nothing called that method. Such an import now confirms
+only by way of a call to its function. It still counts as a possible path, so
+it can never help clear anything.
+
+**A graph answers only for the version it was built from.** A `uv.lock` can pin
+one package twice, for different platforms. The installed `onnx` 1.23.2 was
+used to judge a pinned 1.19.0, which raised false alarms and could as easily
+have cleared a vulnerable version. One version is analysed, the installed one
+if there is one, and the other is reported as `package_not_analysed`.
+
+The last four were found only by scanning real installed packages. No fixture
 would have shown them.
 
 ## What the verdicts mean
@@ -78,7 +92,7 @@ would have shown them.
 | Verdict | What it says |
 |---|---|
 | `reachable_confirmed` | A path exists through statically resolved calls. Act on this. |
-| `reachable_possible` | A path exists, but it depends on a call that could not be resolved exactly — dynamic dispatch, or a class reached only by import. Conservative on purpose. |
+| `reachable_possible` | A path exists, but it depends on a call that could not be resolved exactly — dynamic dispatch, a class or module reached only by import, or an import inside a function that may never run. Conservative on purpose. |
 | `unreachable` | The dependency's code was read and no path reached the symbols. **This is the clearance.** |
 | `package_not_analysed` | The dependency's source was not available. Not a clearance. |
 | `no_symbols` | The advisory's fix could not be resolved to functions, so reachability could not narrow anything. The finding stands on the version match alone. |

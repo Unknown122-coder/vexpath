@@ -22,7 +22,7 @@ Resolved precisely:
   subclass. Those edges are certain when the subclass is constructed somewhere
   in the analysed source, and guesses otherwise.
 - Imports, as edges to the imported module, because importing runs its
-  top-level code. Re-exports through a package's `__init__` are chained, so
+  top-level code. An import inside a function belongs to that function. Re-exports through a package's `__init__` are chained, so
   `from requests import Session` finds the class in `requests.sessions`.
 
 Admitted rather than guessed:
@@ -198,6 +198,18 @@ class _ClassInfo:
     attribute_types: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class _Import:
+    """One imported name, and what has to happen before it is imported."""
+
+    target: str
+    line: int
+    #: The function whose body holds the statement, if one does.
+    owner: str | None = None
+    #: True when loading the module does not run this import.
+    deferred: bool = False
+
+
 @dataclass(slots=True)
 class _Module:
     name: str
@@ -208,11 +220,11 @@ class _Module:
     #: Local name to fully qualified target, from import statements.
     imports: dict[str, str] = field(default_factory=dict)
     #: Modules imported, as edges from this module.
-    imported_modules: list[tuple[str, int]] = field(default_factory=list)
+    imported_modules: list[_Import] = field(default_factory=list)
     #: Names from ``from X import Y`` that might be submodules rather than
     #: definitions. Which one it is cannot be told from the statement alone, so
     #: the decision is deferred until the whole build is known.
-    import_candidates: list[tuple[str, int]] = field(default_factory=list)
+    import_candidates: list[_Import] = field(default_factory=list)
     definitions: list[_Definition] = field(default_factory=list)
     classes: dict[str, _ClassInfo] = field(default_factory=dict)
     #: Module-level names bound to a class, from ``x = Foo()``.
@@ -357,21 +369,60 @@ def _collect(module: _Module) -> None:
     _collect_global_types(module)
 
 
+def _import_statements(
+    scope: ast.AST, *, prefix: str, owner: str | None = None, deferred: bool = False
+) -> Iterator[tuple[ast.Import | ast.ImportFrom, str | None, bool]]:
+    """Yield every import, with the function that runs it.
+
+    An import inside a function runs when the function is called, not when the
+    module is loaded, and libraries put them there precisely because the module
+    is expensive or optional. ``owner`` is the outermost function, which is the
+    one whose calls the graph records. An import under ``if TYPE_CHECKING:``
+    has no owner and is still deferred: nothing at run time executes it.
+    """
+    for node in ast.iter_child_nodes(scope):
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            yield node, owner, deferred
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and owner is None:
+            yield from _import_statements(
+                node, prefix=prefix, owner=f"{prefix}.{node.name}", deferred=True
+            )
+        elif isinstance(node, ast.ClassDef) and owner is None:
+            yield from _import_statements(
+                node, prefix=f"{prefix}.{node.name}", owner=owner, deferred=deferred
+            )
+        elif isinstance(node, ast.If) and _is_type_checking(node.test):
+            for index, branch in enumerate((node.body, node.orelse)):
+                yield from _import_statements(
+                    ast.Module(body=branch, type_ignores=[]),
+                    prefix=prefix,
+                    owner=owner,
+                    deferred=deferred or index == 0,
+                )
+        else:
+            yield from _import_statements(node, prefix=prefix, owner=owner, deferred=deferred)
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    name = _dotted_name(test)
+    return name is not None and name.rpartition(".")[2] == "TYPE_CHECKING"
+
+
 def _collect_imports(module: _Module) -> None:
-    for node in ast.walk(module.tree):
+    for node, owner, deferred in _import_statements(module.tree, prefix=module.name):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 target = alias.name
                 local = alias.asname or target.split(".")[0]
                 module.imports[local] = target if alias.asname else target.split(".")[0]
                 module.imports.setdefault(target, target)
-                module.imported_modules.append((target, node.lineno))
+                module.imported_modules.append(_Import(target, node.lineno, owner, deferred))
         elif isinstance(node, ast.ImportFrom):
             base = _resolve_relative(module, node)
             if base is None:
                 continue
             if node.module or node.level:
-                module.imported_modules.append((base, node.lineno))
+                module.imported_modules.append(_Import(base, node.lineno, owner, deferred))
             for alias in node.names:
                 if alias.name == "*":
                     # A star import binds names this analysis cannot enumerate
@@ -387,7 +438,7 @@ def _collect_imports(module: _Module) -> None:
                 # one direction hides findings and in the other floods the
                 # report, so the choice is made in the resolution pass, where
                 # the whole build is visible.
-                module.import_candidates.append((qualified, node.lineno))
+                module.import_candidates.append(_Import(qualified, node.lineno, owner, deferred))
 
 
 def _resolve_relative(module: _Module, node: ast.ImportFrom) -> str | None:
@@ -448,6 +499,10 @@ def _collect_definitions(
             # Nested functions are reachable only through their parent, and
             # treating them as separate symbols adds noise without changing a
             # verdict, so their bodies are analysed as part of the parent.
+        elif isinstance(node, ast.stmt | ast.excepthandler | ast.match_case):
+            # An if, try or with does not open a scope: what it defines belongs
+            # to the module or class around it.
+            _collect_definitions(module, node, prefix=prefix, owner=owner)
 
 
 def _collect_self_attributes(
@@ -742,15 +797,36 @@ def _resolve(
             package=module.package,
         )
         # Importing a module runs its top-level code, so an import is an edge.
-        for imported, line in module.imported_modules:
-            add_edge(module.name, imported, EdgeKind.IMPORT, line)
+        # One that waits for a function to be called belongs to that function.
+        # The module keeps a guessed edge to it: a call this analysis failed to
+        # resolve may still run the function, so the import can go on blocking
+        # a clearance, but it can no longer confirm anything by itself.
+        defined = {definition.qualname for definition in module.definitions}
+
+        def add_import(
+            item: _Import, *, source: str = module.name, known: set[str] = defined
+        ) -> None:
+            if not item.deferred:
+                add_edge(source, item.target, EdgeKind.IMPORT, item.line)
+                return
+            add_edge(source, item.target, EdgeKind.DYNAMIC, item.line)
+            if item.owner in known:
+                add_edge(item.owner, item.target, EdgeKind.IMPORT, item.line)
+
+        # Importing a.b.c runs a and a.b first.
+        parent = module.name.rpartition(".")[0]
+        if parent in modules:
+            add_edge(module.name, parent, EdgeKind.IMPORT, None)
+
+        for item in module.imported_modules:
+            add_import(item)
         # A candidate becomes an edge only when this build confirms it is a
         # module. For a package outside this build, its own graph records which
         # of its names are modules, so the question is answered there instead
         # of guessed here.
-        for candidate, line in module.import_candidates:
-            if candidate in modules:
-                add_edge(module.name, candidate, EdgeKind.IMPORT, line)
+        for item in module.import_candidates:
+            if item.target in modules:
+                add_import(item)
 
         # A package's __init__ re-exports names; chaining those is what makes
         # "from requests import Session" find the class in requests.sessions.
@@ -823,8 +899,8 @@ def _resolve(
 
             # An opaque function is assumed to reach what its module imports.
             if definition.opaque:
-                for imported, line in module.imported_modules:
-                    add_edge(definition.qualname, imported, EdgeKind.OPAQUE, line)
+                for item in module.imported_modules:
+                    add_edge(definition.qualname, item.target, EdgeKind.OPAQUE, item.line)
                 for target, kind in _getattr_targets(module, definition, resolver):
                     add_edge(definition.qualname, target, kind, definition.line)
 
@@ -917,18 +993,24 @@ def _calls_in(node: ast.AST) -> Iterator[ast.Call]:
             yield child
 
 
-def _module_level_calls(tree: ast.Module) -> Iterator[ast.Call]:
+def _module_level_calls(scope: ast.AST) -> Iterator[ast.Call]:
     """Yield calls that run when the module is imported.
 
-    Function and class bodies are excluded: those run when called, and are
-    attributed to their own symbol.
+    A function body is excluded wherever the function is defined, because it
+    runs when called and is attributed to its own symbol. Its default values
+    are not: those are evaluated by the ``def`` statement. A class body runs
+    on import too, so the calls in one count.
     """
-    for statement in tree.body:
-        if isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+    for node in ast.iter_child_nodes(scope):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            defaults = [*node.args.defaults, *node.args.kw_defaults]
+            for default in defaults:
+                if default is not None:
+                    yield from (call for call in ast.walk(default) if isinstance(call, ast.Call))
             continue
-        for child in ast.walk(statement):
-            if isinstance(child, ast.Call):
-                yield child
+        if isinstance(node, ast.Call):
+            yield node
+        yield from _module_level_calls(node)
 
 
 def _getattr_targets(

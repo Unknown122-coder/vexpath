@@ -272,6 +272,39 @@ def test_a_missing_dependency_is_reported_with_a_reason(
     assert "not installed" in result.unavailable["requests"]
 
 
+@pytest.mark.parametrize("installed_first", [True, False])
+def test_two_pinned_versions_are_never_merged_into_one_graph(
+    environment: Path, fixture_repos_dir: Path, tmp_path: Path, installed_first: bool
+) -> None:
+    """A uv lockfile can pin one package twice, for different platforms.
+
+    Both graphs can be in the cache at once, and linking both would mix the
+    code of two releases. The installed one is what runs here, so it is the
+    one used, whatever order the lockfile lists them in.
+    """
+    from vexpath_core.sbom import generate_sbom
+
+    sbom = generate_sbom(fixture_repos_dir / "direct-call", clock=CLOCK)
+    installed = next(item for item in sbom.components if item.name == "requests")
+    other = installed.model_copy(update={"version": "2.99.0"})
+    cache = GraphCache(tmp_path / "cache")
+    cache.put(
+        CallGraph(
+            package="requests",
+            version="2.99.0",
+            nodes={"requests": Node("requests", SymbolKind.MODULE, package="requests")},
+        )
+    )
+
+    pair = [installed, other] if installed_first else [other, installed]
+    result = graphs_for(pair, locations=site_packages_directories(environment), cache=cache)
+
+    assert result.versions == {"requests": installed.version}
+    assert [graph.version for graph in result.graphs] == [installed.version]
+    assert "more than one version" in result.unavailable["requests 2.99.0"]
+    assert "requests" not in result.unavailable
+
+
 def test_the_cache_is_used_on_a_second_run(
     environment: Path, fixture_repos_dir: Path, tmp_path: Path
 ) -> None:

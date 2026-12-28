@@ -88,6 +88,10 @@ and which do not.
   callables, C extensions.** Unresolved calls are counted and published; a
   high unresolved ratio means the graph could not see much, and a clearance
   from such a graph deserves less weight.
+- **Calls Python makes for you.** `with lock:` runs `__enter__` and `__exit__`,
+  a `for` loop runs `__iter__`, and `a + b` may run `__add__`. None of these is
+  written as a call, and none is followed yet, so a path that exists only
+  through one of them is missed. A clearance can be wrong because of this.
 - **Exploitation without your code calling anything** — a parser a framework
   invokes on untrusted input, for instance.
 - **Malicious packages.** Reachability is never applied to a `MAL-` advisory:

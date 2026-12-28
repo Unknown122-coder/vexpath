@@ -7,6 +7,8 @@ spelled out individually rather than left to emerge from the benchmark.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from vexpath_core.enums import (
@@ -750,3 +752,122 @@ def test_an_ambiguous_package_root_is_not_guessed() -> None:
     assert result.status is ReachStatus.SYMBOLS_UNKNOWN
     assert result.reason is ReachReason.SYMBOLS_NOT_IN_VERSION
     assert result.searched_symbols == ("python_multipart",)
+
+
+# --- Module and class evidence together is still not a call -----------------
+
+
+def _module_and_class_graph(*, call_the_method: bool = False) -> CallGraph:
+    base = _class_graph(arrival=EdgeKind.IMPORT)
+    nodes = {
+        **base.nodes,
+        "app.main.run": Node("app.main.run", SymbolKind.FUNCTION, file="app/main.py", line=4),
+    }
+    edges = dict(base.edges)
+    if call_the_method:
+        edges["app.main.run"] = (Edge("app.main.run", TARGET, EdgeKind.STATIC, 5),)
+    return CallGraph(nodes=nodes, edges=edges, quality=base.quality)
+
+
+MODULE_CLASS_AND_METHOD = (
+    ("requests.sessions", SymbolKind.MODULE),
+    (CLASS_SYMBOL, SymbolKind.CLASS),
+    (TARGET, SymbolKind.METHOD),
+)
+
+
+def test_a_module_and_a_class_reached_by_import_do_not_add_up_to_a_call() -> None:
+    """Each alone was a possibility; both together were reported confirmed.
+
+    Each rule asked whether *every* match was its own kind, so a mixture
+    satisfied neither and fell through. Eleven of sixteen confirmations on a
+    real project had no vulnerable function behind them.
+    """
+    result = decide(
+        _finding(),
+        [_symbol(name, kind=kind) for name, kind in MODULE_CLASS_AND_METHOD],
+        _context(_module_and_class_graph()),
+    )
+    assert result.status is ReachStatus.REACHABLE_POSSIBLE
+    assert result.reason is ReachReason.CLASS_BODY_ONLY
+
+
+def test_the_evidence_shown_is_the_function_not_the_module() -> None:
+    """A confirmed verdict must show the path that confirms it."""
+    result = decide(
+        _finding(),
+        [_symbol(name, kind=kind) for name, kind in MODULE_CLASS_AND_METHOD],
+        _context(_module_and_class_graph(call_the_method=True)),
+    )
+    assert result.status is ReachStatus.REACHABLE_CONFIRMED
+    assert result.matched_symbols[0] == TARGET
+    assert result.shortest_path[-1].symbol == TARGET
+    assert result.explanation.startswith(TARGET)
+
+
+def test_a_call_before_the_import_does_not_make_a_class_body_a_call() -> None:
+    """How the class itself is arrived at decides, not how its module is."""
+    base = _class_graph(arrival=EdgeKind.IMPORT)
+    graph = CallGraph(
+        nodes={
+            **base.nodes,
+            "app.main.run": Node("app.main.run", SymbolKind.FUNCTION, line=4, end_line=6),
+            "app.main.load": Node("app.main.load", SymbolKind.FUNCTION, line=8, end_line=9),
+        },
+        edges={
+            "app.main.run": (Edge("app.main.run", "app.main.load", EdgeKind.STATIC, 5),),
+            "app.main.load": (Edge("app.main.load", "requests.sessions", EdgeKind.IMPORT, 9),),
+            "requests.sessions": base.edges["requests.sessions"],
+        },
+        quality=base.quality,
+    )
+    result = decide(
+        _finding(),
+        [_symbol(CLASS_SYMBOL, kind=SymbolKind.CLASS), _symbol(TARGET)],
+        _context(graph),
+    )
+    assert result.status is ReachStatus.REACHABLE_POSSIBLE
+
+
+def test_a_class_both_imported_and_constructed_is_confirmed_by_the_call() -> None:
+    """The import is usually the shorter path, and must not hide the call."""
+    base = _class_graph(arrival=EdgeKind.IMPORT)
+    graph = CallGraph(
+        nodes={
+            **base.nodes,
+            "app.main.run": Node("app.main.run", SymbolKind.FUNCTION, line=4, end_line=6),
+        },
+        edges={
+            **base.edges,
+            "app.main.run": (Edge("app.main.run", CLASS_SYMBOL, EdgeKind.STATIC, 5),),
+        },
+        quality=base.quality,
+    )
+    result = decide(
+        _finding(),
+        [_symbol(CLASS_SYMBOL, kind=SymbolKind.CLASS), _symbol(TARGET)],
+        _context(graph),
+    )
+    assert result.status is ReachStatus.REACHABLE_CONFIRMED
+    assert [step.symbol for step in result.shortest_path] == ["app.main.run", CLASS_SYMBOL]
+
+
+# --- A graph answers only for the version it was built from -----------------
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+def test_another_versions_graph_decides_nothing(reachable: bool) -> None:
+    """A lockfile may pin one package twice, for different platforms.
+
+    The graph of one was used to answer for the other. That raised false
+    alarms on onnx, and could equally have cleared a vulnerable version on
+    the strength of a fixed one.
+    """
+    graph = _graph(reachable=reachable)
+    context = replace(_context(graph), analysed_versions={PACKAGE: "2.99.0"})
+    result = decide(_finding(), [_symbol()], context)
+
+    assert result.status is ReachStatus.SYMBOLS_UNKNOWN
+    assert result.reason is ReachReason.PACKAGE_NOT_ANALYSED
+    assert "2.99.0" in result.explanation
+    assert "2.31.0" in result.explanation

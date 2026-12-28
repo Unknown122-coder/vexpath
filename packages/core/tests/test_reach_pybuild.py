@@ -649,3 +649,214 @@ def test_node_kinds_are_recorded(tmp_path: Path) -> None:
     assert graph.nodes["app.Thing"].kind is SymbolKind.CLASS
     assert graph.nodes["app.Thing.method"].kind is SymbolKind.METHOD
     assert graph.nodes["app.function"].kind is SymbolKind.FUNCTION
+
+
+# --- When an import runs ----------------------------------------------------
+#
+# Found by scanning a real project on 2026-12-28. Thirteen filelock findings
+# were "confirmed" through ``torch._inductor.debug``, whose only import of
+# filelock sits inside a method nothing in the project calls.
+
+
+def test_an_import_inside_a_function_does_not_run_with_the_module(tmp_path: Path) -> None:
+    """It stays possible, so it can block a clearance but never confirm."""
+    write(tmp_path, "app.py", "def rarely():\n    import helper\n")
+    write(tmp_path, "helper.py", "VALUE = 1\n")
+    graph = graph_for(tmp_path)
+
+    from_module = search(graph, ["app"])
+    assert "helper" not in from_module.certain
+    assert "helper" in from_module.possible
+
+    # Calling the function is what runs the import.
+    assert "helper" in search(graph, ["app.rarely"]).certain
+
+
+def test_a_from_import_of_a_submodule_inside_a_method_is_deferred_too(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        "app.py",
+        """
+        class Thing:
+            def rarely(self):
+                from pkg import impl
+        """,
+    )
+    write(tmp_path, "pkg/__init__.py", "")
+    write(tmp_path, "pkg/impl.py", "VALUE = 1\n")
+    graph = graph_for(tmp_path)
+
+    assert not {"pkg", "pkg.impl"} & search(graph, ["app"]).certain
+    assert {"pkg", "pkg.impl"} <= search(graph, ["app"]).possible
+    assert {"pkg", "pkg.impl"} <= search(graph, ["app.Thing.rarely"]).certain
+
+
+def test_an_import_in_a_class_body_or_a_try_runs_with_the_module(tmp_path: Path) -> None:
+    write(
+        tmp_path,
+        "app.py",
+        """
+        try:
+            import first
+        except ImportError:
+            first = None
+
+
+        class Thing:
+            import second
+        """,
+    )
+    write(tmp_path, "first.py", "")
+    write(tmp_path, "second.py", "")
+    assert {"first", "second"} <= search(graph_for(tmp_path), ["app"]).certain
+
+
+def test_a_type_checking_import_is_not_certain(tmp_path: Path) -> None:
+    """Only a type checker takes that branch. The other one does run."""
+    write(
+        tmp_path,
+        "app.py",
+        """
+        from typing import TYPE_CHECKING
+
+        if TYPE_CHECKING:
+            import typed
+        else:
+            import real
+        """,
+    )
+    write(tmp_path, "typed.py", "")
+    write(tmp_path, "real.py", "")
+    result = search(graph_for(tmp_path), ["app"])
+    assert "typed" not in result.certain
+    assert "real" in result.certain
+
+
+def test_a_module_level_import_wins_over_a_deferred_one(tmp_path: Path) -> None:
+    write(tmp_path, "app.py", "def f():\n    import helper\n\n\nimport helper\n")
+    write(tmp_path, "helper.py", "")
+    assert "helper" in search(graph_for(tmp_path), ["app"]).certain
+
+
+def test_a_function_that_imports_one_module_is_not_taken_for_a_re_export(
+    tmp_path: Path,
+) -> None:
+    """Aliases are recognised by a single import edge; functions now have them."""
+    write(
+        tmp_path,
+        "app.py",
+        """
+        import lib
+
+
+        def main():
+            lib.load.run()
+        """,
+    )
+    write(tmp_path, "lib.py", "def load():\n    import helper\n")
+    write(tmp_path, "helper.py", "def run():\n    return 1\n")
+    graph = link([graph_for(tmp_path)])
+    assert "helper.run" not in targets(graph, "app.main")
+
+
+def test_importing_a_submodule_runs_its_parent_packages(tmp_path: Path) -> None:
+    """Python runs ``a`` and ``a.b`` before ``a.b.c``.
+
+    Leaving that out hides whatever a package does when it is imported, and a
+    hidden path is one that can clear a finding it should not.
+    """
+    write(tmp_path, "app.py", "import a.b.c\n")
+    write(tmp_path, "a/__init__.py", "from side import effect\n\neffect()\n")
+    write(tmp_path, "a/b/__init__.py", "")
+    write(tmp_path, "a/b/c.py", "")
+    write(tmp_path, "side.py", "def effect():\n    return 1\n")
+    result = search(graph_for(tmp_path), ["app"])
+    assert {"a", "a.b", "a.b.c", "side.effect"} <= result.certain
+
+
+def test_a_definition_inside_a_try_or_an_if_is_seen(tmp_path: Path) -> None:
+    """Compatibility fallbacks are written this way everywhere.
+
+    They were not recorded, and what they call was attributed to the module
+    instead, which reported a fallback as running whenever its module loads.
+    """
+    write(
+        tmp_path,
+        "app.py",
+        """
+        import sys
+
+        try:
+            from fast import load
+        except ImportError:
+
+            def load():
+                return danger()
+
+        if sys.version_info >= (3, 12):
+
+            class Reader:
+                def read(self):
+                    return risky()
+
+        else:
+
+            class Reader:
+                def read(self):
+                    return older()
+
+
+        def danger():
+            return 1
+
+
+        def risky():
+            return 1
+
+
+        def older():
+            return 1
+
+
+        def main():
+            load()
+            Reader().read()
+        """,
+    )
+    graph = graph_for(tmp_path)
+    assert {"app.load", "app.Reader", "app.Reader.read"} <= set(graph.nodes)
+    # Which branch runs is not known here, so both must be followed.
+    reached = search(graph, ["app.main"]).possible
+    assert {"app.danger", "app.risky", "app.older"} <= reached
+    # Defining is still not calling.
+    assert not {"app.danger", "app.risky", "app.older"} & search(graph, ["app"]).possible
+
+
+def test_calls_in_a_class_body_and_in_defaults_run_on_import(tmp_path: Path) -> None:
+    """Both run when the module loads, and both were being skipped."""
+    write(
+        tmp_path,
+        "app.py",
+        """
+        def table():
+            return 1
+
+
+        def default():
+            return 1
+
+
+        def quiet():
+            return 1
+
+
+        class Thing:
+            rows = table()
+
+            def method(self, value=default()):
+                return quiet()
+        """,
+    )
+    result = search(graph_for(tmp_path), ["app"])
+    assert {"app.table", "app.default"} <= result.certain
+    assert "app.quiet" not in result.possible

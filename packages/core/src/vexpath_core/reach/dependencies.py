@@ -84,7 +84,11 @@ class DependencyGraphs:
     #: Packages whose graph is present, so a finding against them can be
     #: cleared. Anything outside this set can only ever be confirmed.
     analysed: set[str] = field(default_factory=set)
-    #: Packages in the inventory with no available source, and why.
+    #: The version each analysed package was graphed at. A lockfile can pin a
+    #: package twice for different platforms, and a graph answers for one.
+    versions: dict[str, str] = field(default_factory=dict)
+    #: Packages in the inventory with no available source, and why. A version
+    #: passed over because another was analysed is keyed ``name version``.
     unavailable: dict[str, str] = field(default_factory=dict)
     cache_hits: int = 0
     cache_misses: int = 0
@@ -250,10 +254,19 @@ def graphs_for(
     )
     result = DependencyGraphs()
 
-    for component in components:
+    for component in _installed_first(components, installed):
         if component.ecosystem != "PyPI":
             # Other ecosystems are reported as unsupported by the verdict
             # layer, not as missing graphs.
+            continue
+        analysed = result.versions.get(component.name)
+        if analysed is not None:
+            # Two releases define the same names, so linking both would mix
+            # their code and let either one answer for the other.
+            if analysed != component.version:
+                result.unavailable[f"{component.name} {component.version}"] = (
+                    "the lockfile pins more than one version and a different one was analysed"
+                )
             continue
 
         graph = cache.get(component.name, component.version) if cache else None
@@ -284,8 +297,23 @@ def graphs_for(
 
         result.graphs.append(graph)
         result.analysed.add(component.name)
+        result.versions[component.name] = component.version
+        # An earlier version of this package may have had no source.
+        result.unavailable.pop(component.name, None)
 
     return result
+
+
+def _installed_first(
+    components: Iterable[Component], installed: dict[str, InstalledDistribution]
+) -> list[Component]:
+    """Put the version that is really installed ahead of any other pin of it."""
+
+    def is_not_installed(component: Component) -> bool:
+        distribution = installed.get(component.name)
+        return distribution is None or distribution.version != component.version
+
+    return sorted(components, key=is_not_installed)
 
 
 def _source_root(
