@@ -1435,7 +1435,7 @@ that says what this does badly.
 ### Corrected after a real scan, 2026-12-28
 
 Scanning an unpublished project with 135 components produced sixteen confirmed
-findings, and none survived a reading of the source. What was wrong, all fixed:
+findings, and none is still confirmed now that these are fixed:
 
 - One package pinned at two versions was judged by the graph of either.
 - A match on a module and a class together was reported as a confirmed call.
